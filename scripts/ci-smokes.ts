@@ -53,6 +53,7 @@ const SMOKES = [
   "codeact-smoke.ts",         // code-as-action: parse (last-block) + observation + loop + gate + loop-guard
   "architect-smoke.ts",       // architect/editor two-model edits: prompts + search-replace parse + pipeline + apply
   "provider-smoke.ts",        // provider translation + token caps + cache_control + vision/image translation
+  "provider-http-smoke.ts",   // bounded error responses + cancellation during retry backoff
   "vision-smoke.ts",          // vision path: tool {text,images} → tool_result blocks → provider wire, vision-gated
   "multimind-smoke.ts",       // multi-mind runtime (read-only filter + parallel order)
   "skills-smoke.ts",          // skills registry discovery + lazy-load
