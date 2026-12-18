@@ -4,7 +4,7 @@
 // cap would abort real work. Instead we abort only when NO bytes arrive for `idleMs` — which also
 // kills the silent-hang failure mode (a dropped connection stops producing chunks → idle abort →
 // the caller can retry) that a plain un-timed `fetch` would hang on forever.
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+import { setTimeout as sleep } from "node:timers/promises";
 
 /** Exponential backoff with jitter, capped. */
 function backoff(attempt: number): number {
@@ -32,6 +32,10 @@ export async function* streamSSE(opts: StreamOpts): AsyncGenerator<any> {
   const retries = opts.retries ?? 2;
   const ext = opts.signal;
   const stopped = () => ext?.aborted ?? false;
+  const waitBackoff = async (attempt: number) => {
+    try { await sleep(backoff(attempt), undefined, { signal: ext }); }
+    catch (e) { if (stopped()) throw new AbortedError(); throw e; }
+  };
   if (stopped()) throw new AbortedError();
 
   let res: Response | undefined;
@@ -41,6 +45,7 @@ export async function* streamSSE(opts: StreamOpts): AsyncGenerator<any> {
   ext?.addEventListener("abort", onExtAbort);
   try {
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (stopped()) throw new AbortedError();
     active = new AbortController();
     const ctrl = active;
     const connectTimer = setTimeout(() => ctrl.abort(), idleMs); // time-to-first-byte bound
@@ -51,23 +56,39 @@ export async function* streamSSE(opts: StreamOpts): AsyncGenerator<any> {
         // Release the unread error body before retrying — an undrained response body pins the underlying
         // socket (it isn't returned to the pool until consumed/cancelled), leaking a connection per retry.
         try { await res.body?.cancel(); } catch { /* already closed */ }
-        await sleep(backoff(attempt)); continue;
+        await waitBackoff(attempt); continue;
       }
       break;
     } catch (e) {
       clearTimeout(connectTimer);
       lastErr = e;
       if (stopped()) throw new AbortedError();            // ESC: don't retry, report as stopped
-      if (attempt < retries) { await sleep(backoff(attempt)); continue; }
+      if (attempt < retries) { await waitBackoff(attempt); continue; }
       throw new Error(`request failed after ${retries + 1} attempts: ${(e as Error).message}`);
     }
   }
   if (!res) throw new Error(`request failed: ${(lastErr as Error)?.message ?? "unknown"}`);
-  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 800)}`);
+  if (stopped()) throw new AbortedError();
+  // Header receipt clears the connect timer. Bound diagnostic body reads separately so a
+  // stalled error response (or non-SSE proxy) cannot hold up provider failover.
+  const readErrorBody = async (response: Response): Promise<string> => {
+    const timer = setTimeout(() => active?.abort(), idleMs);
+    try {
+      const body = await response.text();
+      if (stopped()) throw new AbortedError();
+      return body;
+    } catch {
+      if (stopped()) throw new AbortedError();
+      return "[response body unavailable]";
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  if (!res.ok) throw new Error(`API ${res.status}: ${(await readErrorBody(res)).slice(0, 800)}`);
   const ctype = res.headers.get("content-type") ?? "";
   if (!ctype.includes("event-stream")) {
     // Non-streaming server: surface loudly rather than silently yielding nothing.
-    throw new Error(`expected text/event-stream, got "${ctype}": ${(await res.text()).slice(0, 400)}`);
+    throw new Error(`expected text/event-stream, got "${ctype}": ${(await readErrorBody(res)).slice(0, 400)}`);
   }
   if (!res.body) throw new Error("streaming response had no body");
 
